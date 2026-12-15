@@ -15,7 +15,7 @@ Add the SDK to your project using npm or include it via a `<script>` tag for dir
 - **Using a Script Tag:**
 
     ```html
-    <script src="https://cdn.jsdelivr.net/npm/@aiztechlabs/cardio-sdk@2.0.0/dist/iselfie-cardio-sdk.umd.min.js"></script>
+    <script src="https://cdn.jsdelivr.net/npm/@aiztechlabs/cardio-sdk@2.0.4/dist/iselfie-cardio-sdk.umd.min.js"></script>
     ```
 
     Always pin a version in the script URL (as above) so a future release cannot change your integration until you choose to upgrade.
@@ -28,7 +28,7 @@ In case of using NPM, use the following code snippet to initialize the SDK.
 import iSelfieCardioSDK from '@aiztechlabs/cardio-sdk';
 
 // Using API Key verification method (default)
-const sdk = await ISelfieTestSDK({
+const sdk = await iSelfieCardioSDK({
   apiKey: "your-api-key", // When verificationMethod is 'apikey', this should be your API key
   appUserId: "user-id",
   verificationMethod: "apikey", // Optional: 'apikey' (default) or 'accesstoken' (case insensitive)
@@ -67,7 +67,7 @@ const sdk = await ISelfieTestSDK({
 });
 
 // Using Access Token verification method
-const sdkWithToken = await ISelfieTestSDK({
+const sdkWithToken = await iSelfieCardioSDK({
   apiKey: "your-access-token", // When verificationMethod is 'accesstoken', this should be your access token
   appUserId: "user-id",
   organizationId: "your-organization-id", // Required when using accesstoken verification
@@ -94,7 +94,7 @@ In case of using direct script tag for HTML, use the code below.
 <script>
   (async function() {
     // Using API Key verification method (default)
-    var sdk = await ISelfieTestSDK({
+    var sdk = await window.ISelfieCardioSDK({
       apiKey: "your-api-key", // When verificationMethod is 'apikey', this should be your API key
       appUserId: "user-id",
       verificationMethod: "apikey", // Optional: 'apikey' (default) or 'accesstoken' (case insensitive)
@@ -469,33 +469,99 @@ The `startCardioTest()` method initiates the cardio test process. This method ca
 
 **Note**: Ensure that the SDK is properly initialized before calling `startCardioTest()`. Due to iOS restrictions requiring playback to be initiated through user interaction, the `disableAudio` option   cannot be set to false (audio enabled) while the `instructionPage.hidden` option is set to true. In this scenario, the SDK displays a "Continue" button without additional instructions, allowing users to initiate audio playback on the test screen.
 
-When a webhook is configured through the developer dashboard, it will be triggered upon the completion of the test. The data sent to the webhook is in JSON format and follows the structure shown in the example below.
+## Calibration
 
-**Important**: We consider only HTTP status code 200 as a successful response for webhook calls to your endpoint.  
+Blood-pressure calibration is a cuff reading plus a face scan. It is stored for the patient id passed at init (`appUserId`). The organization comes from the API key. Coefficients never leave the server.
 
- ```javascript
+`patientStatus()` reads that state without opening the iframe. It resolves with:
+
+```json
+{
+  "app_user_id": "patient-42",
+  "profile": { "dob": "1980-05-17", "sex": "female" },
+  "calibration": {
+    "calibrated": true,
+    "expired": false,
+    "calibratedAt": "2026-12-09T15:00:00.000Z",
+    "validUntil": "2027-03-09T15:00:00.000Z",
+    "readings": 1
+  }
+}
+```
+
+`dob` and `sex` are `null` until the person saves them. `calibrated` is true only while the fit is inside 90 days. `expired` is true when a fit exists and that window has passed.
+
+`startCalibration()` opens the wizard in the same container as a cardio test. The person can skip date of birth and sex. The cuff reading is mmHg or kPa. When the scan is saved, the wizard shows the valid-until date.
+
+- **Close** resolves `{ status }`, where `status` is the same object `patientStatus()` returns, and removes the iframe.
+- **Start test** keeps the promise open, runs a scan that uses the saved fit, and resolves `{ test, status }`. `test.bp` then has `systolic`, `diastolic`, `calibrated_at`, `valid_until`, and `calibration_expired`.
+- Closing before the wizard finishes rejects with `AIZERR011`, the same as a cancelled cardio test.
+
+```javascript
+const status = await sdk.patientStatus();
+
+sdk.startCalibration()
+  .then(function (result) {
+    // Close: { status }
+    // Start test: { test, status }
+  })
+  .catch(function (error) {
+    console.error(error.code, error.message);
+  });
+```
+
+`startCardioTest()` stays the regular number scan. It does not ask about calibration and it does not send a cuff fit. `startAppointmentScan()` is the separate TeleHealth entry. A current fit is used on that scan. An expired fit opens calibration first. A patient with no fit can calibrate or skip. Recalibration on its own is `startCalibration()`.
+
+When a webhook is configured through the developer dashboard, it will be triggered upon the completion of the test. The data sent to the webhook is JSON. Heart rate, heart rate variability, respiratory rate, and SpO2 keep the same fields. **`bp` does not.** Read `bp` by which fields are present. Do not assume `systolic` is always there.
+
+**Important**: We consider only HTTP status code 200 as a successful response for webhook calls to your endpoint.
+
+A patient with no cuff fit gets a classification. There are no blood-pressure numbers. `color` is `green`, `yellow`, `amber`, `red`, or `gray`. `label` is Normal, Elevated, High, or Indeterminate. Yellow and amber are both Elevated.
+
+```json
 {
   "data": {
-    "organizationId": "673f477ac141e45a54e76b7a",
-    "user_agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36",
+    "organizationId": "6b16f32d0430c947a57950da",
+    "user_agent": "ISelfieSDK/1.0.0 (iOS 27.3; iPhone19,3) ai.iselfie.fluttersdkdemo/1.0.2",
     "cardio_api_version": "1",
-    "hr": {
-      "value": 86,
-      "irregular": false,
-      "confidence": "medium"
-    },
-    "hrv": 36,
-    "rr": 23,
-    "spo2": 99,
+    "hr": { "value": 96, "irregular": false },
+    "hrv": 24,
+    "rr": 20,
+    "spo2": 98,
+    "bp": { "color": "red", "label": "High", "message": "red" },
+    "error": null,
+    "app_user_id": "flutter-sdk-demo-user",
+    "_id": "6b1adab860ec4cffa151a06c",
+    "createdAt": "2026-12-10T17:00:40.604Z",
+    "updatedAt": "2026-12-10T17:00:40.604Z"
+  }
+}
+```
+
+A patient with a cuff fit gets the numbers, in mmHg, plus when that fit was taken and when it ends. `calibration_expired` is true when the fit is past 90 days. The numbers are still sent.
+
+```json
+{
+  "data": {
+    "organizationId": "6b16f32d0430c947a57950da",
+    "user_agent": "ISelfieSDK/1.0.0 (iOS 27.3; iPhone19,3) ai.iselfie.fluttersdkdemo/1.0.0",
+    "cardio_api_version": "1",
+    "hr": { "value": 74, "irregular": false },
+    "hrv": 23,
+    "rr": 20,
+    "spo2": 97,
     "bp": {
-      "systolic": 124,
-      "diastolic": 67
+      "systolic": 112,
+      "diastolic": 67,
+      "calibrated_at": "2026-12-09T21:46:57.483Z",
+      "valid_until": "2027-03-09T21:46:57.483Z",
+      "calibration_expired": false
     },
     "error": null,
-    "app_user_id": "1",
-    "_id": "6780728427deef27cc27dd26",
-    "createdAt": "2025-01-10T01:06:12.159Z",
-    "updatedAt": "2025-01-10T01:06:12.159Z"
+    "app_user_id": "flutter-sdk-demo-mxgnowtt",
+    "_id": "6b19ccb5e0a44c61eec39339",
+    "createdAt": "2026-12-09T21:48:37.186Z",
+    "updatedAt": "2026-12-09T21:48:37.186Z"
   }
 }
 ```
@@ -516,7 +582,7 @@ When initialization is refused, `sdk.isAvailable.code` carries one of the codes 
 | `AIZERR009` | Invalid API key (`verificationMethod: "apikey"`). Also returned when the API answers 401/403 to the organization status or subscription request. |
 | `AIZERR010` | Product not entitled (`entitlementSource: "rbac"` and the server reports that the cardio product is not entitled). |
 | `AIZERR011` | Test cancelled. The embedded test was closed before it completed, so the pending `startCardioTest()` promise rejects instead of staying pending. |
-| `AIZERR012` | The service could not be reached, or it failed. Returned when verification gets no reply at all (offline, DNS, TLS, a connection reset, a blocked cross-origin request) and when it answers 5xx. Deliberately distinct from `AIZERR008`/`AIZERR009`: nothing here says the credential is bad, and renewing one will not help. |
+| `AIZERR012` | The service could not be reached, or it failed. Returned when verification gets no reply at all (no connection, DNS, TLS, a connection reset, a blocked cross-origin request) and when it answers 5xx. Deliberately distinct from `AIZERR008`/`AIZERR009`: nothing here says the credential is bad, and renewing one will not help. |
 
 ## Test Result Response
 
@@ -552,11 +618,9 @@ The JSON response contains detailed information about a completed cardio test. T
   Oxygen saturation level.
 
 - **`bp`**: (object)    
-  Blood pressure details:  
-  - **`systolic`**: (number)    
-    Systolic blood pressure.  
-  - **`diastolic`**: (number)    
-    Diastolic blood pressure.
+  Blood pressure. One of the two shapes in the webhook examples above, not both.  
+  - **Classification** (no cuff fit): `color`, `label`, `message`. No `systolic` or `diastolic`.  
+  - **Calibrated fit**: `systolic` and `diastolic` in mmHg, plus `calibrated_at`, `valid_until`, and `calibration_expired`.
 
 - **`error`**: (string | null)    
   Contains error information if any occurs (`null` if no error).
@@ -607,11 +671,9 @@ The JSON response contains detailed information about a completed cardio test. T
   Oxygen saturation level.
 
 - **`bp`**: (object)    
-  Blood pressure details:  
-  - **`systolic`**: (number)    
-    Systolic blood pressure.  
-  - **`diastolic`**: (number)    
-    Diastolic blood pressure.
+  Blood pressure. One of the two shapes in the webhook examples above, not both.  
+  - **Classification** (no cuff fit): `color`, `label`, `message`. No `systolic` or `diastolic`.  
+  - **Calibrated fit**: `systolic` and `diastolic` in mmHg, plus `calibrated_at`, `valid_until`, and `calibration_expired`.
 
 - **`error`**: (string | null)    
   Contains error information if any occurs (`null` if no error).
@@ -710,13 +772,7 @@ Events are generated when the webhook is triggered following a successful test r
   **Example**: `99`  
 
 - **`bp`**: (object)    
-  Blood pressure readings:  
-  - **`systolic`**: (number)    
-    Systolic pressure in mmHg.  
-    **Example**: `124`    
-  - **`diastolic`**: (number)    
-    Diastolic pressure in mmHg.  
-    **Example**: `67`  
+  Blood pressure. Either a classification (`color`, `label`, `message`) or a calibrated reading (`systolic`, `diastolic`, `calibrated_at`, `valid_until`, `calibration_expired`). See the webhook examples.  
 
 - **`error`**: (string | null)    
   Error information, if any.  
@@ -753,6 +809,13 @@ The webhook response provides a comprehensive set of data about the test results
 - **Error Handling**: Logging and addressing any issues detected during the test.
 
 ## Changelog
+
+### Calibration
+
+- `startCalibration()` opens the cuff wizard. Close resolves `{ status }`. Start test resolves `{ test, status }` and the scan uses the saved fit.
+- `patientStatus()` returns the patient's profile and calibration state without opening the iframe.
+- `startCardioTest()` stays the regular number scan. `startAppointmentScan()` is the TeleHealth entry. A current fit is used there. An expired fit opens calibration first.
+- The webhook `bp` object is either a classification (`color`, `label`, `message`) or a calibrated reading (`systolic`, `diastolic`, `calibrated_at`, `valid_until`, `calibration_expired`).
 
 ### 2.0.0
 

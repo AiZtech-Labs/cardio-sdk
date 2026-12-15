@@ -78,6 +78,8 @@ class ISelfieTestInstance {
     constructor(_config) {
         // Initialize class properties
         this.iframe = null;
+        this.iframeKind = null;
+        this.pendingCalibration = null;
         this.resolveTest = null;
         this.rejectTest = null;
         this.domain = window.location.origin; // Get the current domain
@@ -426,7 +428,7 @@ class ISelfieTestInstance {
             return {
                 value: false,
                 message: error?.message || 'Failed to check organization status.',
-                code: error?.code || ERROR_CODES.AIZERR004.code
+                code: error?.code || ERROR_CODES.AIZERR004.code,
             };
         }
     }
@@ -504,10 +506,25 @@ class ISelfieTestInstance {
         return this.isAvailable;
     }
 
-    // Method to create and display the iframe for the test
-    createIframe(container) {
+    iframeSrc(kind, { useCalibration = false } = {}) {
+        if (kind === 'calibration') {
+            return `${this.config.frontend_url}/sdk/calibration?isSDK=true`;
+        }
+        const flags = [
+            kind === 'appointment' ? 'appointment=1' : '',
+            useCalibration ? 'useCalibration=1' : '',
+        ].filter(Boolean).join('&');
+        return `${this.config.frontend_url}/sdk/before-cardio-test?isSDK=true${flags ? `&${flags}` : ''}`;
+    }
+
+    // Method to create and display the iframe for the test or the calibration wizard
+    createIframe(container, kind = 'test') {
+        const src = this.iframeSrc(kind);
         if (this.iframe) {
-            // If iframe already exists, send a message to it
+            if (this.iframeKind !== kind) {
+                this.iframeKind = kind;
+                this.iframe.src = src;
+            }
             this.sendMessageToIframe();
             return;
         }
@@ -522,7 +539,8 @@ class ISelfieTestInstance {
 
         // Set the iframe source URL
         console.log("this.config.frontend_url::", this.config.frontend_url);
-        this.iframe.src = `${this.config.frontend_url}/sdk/before-cardio-test?isSDK=true`;
+        this.iframeKind = kind;
+        this.iframe.src = src;
         container.appendChild(this.iframe); // Append iframe to the container
 
         this.iframe.onload = () => {
@@ -596,6 +614,24 @@ class ISelfieTestInstance {
     handleIncomingMessages(event) {
         const { type, data } = event.data || {};
 
+        if (type === 'iselfietest-calibration-complete') {
+            const status = data?.status ?? null;
+            // Start test stays inside this WebView. The promise stays open until that scan
+            // finishes, and the patient status is attached to its result.
+            if (data?.next === 'test') {
+                this.pendingCalibration = status;
+                if (this.iframe) {
+                    this.iframeKind = 'test';
+                    // The scan that follows a calibration must send bp_screening so the fit is applied.
+                    this.iframe.src = this.iframeSrc('test', { useCalibration: true });
+                }
+                return;
+            }
+            this.pendingCalibration = null;
+            this.settleTest('resolve', { status });
+            this.closeTest();
+        }
+
         if (type === 'iselfietest-close') {
             // A closed test can never complete, so a still-pending promise must be rejected
             // rather than left pending forever.
@@ -608,7 +644,11 @@ class ISelfieTestInstance {
         }
 
         if (type === 'iselfietest-complete') {
-            this.settleTest('resolve', data); // Resolve the test promise with data
+            const payload = this.pendingCalibration
+                ? { ...(data || {}), status: this.pendingCalibration }
+                : data;
+            this.pendingCalibration = null;
+            this.settleTest('resolve', payload); // Resolve the test promise with data
             this.closeTest(); // Close the iframe
         }
 
@@ -628,19 +668,48 @@ class ISelfieTestInstance {
         }
     }
 
-    // Method to start the test
-    startTest() {
+    // Patient calibration state for the integrator, without opening the wizard.
+    // The organization comes from the API key. app_user_id is the one passed at init.
+    async patientStatus() {
+        try {
+            const response = await fetch(`${this.config.backend_url}/sdk/patient/status`, {
+                method: 'POST',
+                headers: {
+                    'Content-Type': 'application/json',
+                    'X-Api-Key': this.apiKey,
+                },
+                body: JSON.stringify({ app_user_id: this.appUserId }),
+            });
+            const result = await readJson(response);
+            if (!response.ok || result.success === false) {
+                const error = new Error(result.message || 'Could not read patient status');
+                if (result.code) error.code = result.code;
+                if (result.params) error.params = result.params;
+                throw error;
+            }
+            return result.data;
+        } catch (error) {
+            if (error.code) throw error;
+            const wrapped = new Error(error.message || 'Could not reach the service');
+            wrapped.code = ERROR_CODES.AIZERR012.code;
+            throw wrapped;
+        }
+    }
+
+    // Method to start the test. kind 'calibration' opens the cuff wizard instead.
+    startTest(kind = 'test') {
         return new Promise(async (resolve, reject) => {
             // An async executor swallows its own throws, which would leave the promise pending
             // forever; route anything unexpected to reject() instead.
             try {
                 this.resolveTest = resolve; // Set resolve handler
                 this.rejectTest = reject; // Set reject handler
+                if (kind !== 'calibration') this.pendingCalibration = null;
 
                 // A second test in the same session may start long after the token was minted.
                 await this.refreshCredentialIfNeeded();
 
-                const isAvailable = await this.checkOrgStatus();
+                let isAvailable = await this.checkOrgStatus();
 
                 if(!isAvailable?.value) {
                     const errorMessage = isAvailable?.message || 'You have reached the maximum limit of cardio test usage policy. Please reach out to administrator.';
@@ -657,7 +726,7 @@ class ISelfieTestInstance {
                     const container = document.getElementById(this.containerId);
 
                     if (container) {
-                        this.createIframe(container);
+                        this.createIframe(container, kind);
                     } else if (retryCount < 3) {
                         console.warn(
                             `Container element with ID "${this.containerId}" not found. Retrying... (${retryCount + 1}/3)`
@@ -676,12 +745,30 @@ class ISelfieTestInstance {
         });
     }
 
-    // Method to close the test and remove the iframe
+    startCalibration() {
+        this.pendingCalibration = null;
+        return this.startTest('calibration');
+    }
+
+    // TeleHealth appointment. The regular startCardioTest() path stays the plain number scan.
+    startAppointmentScan() {
+        return this.startTest('appointment');
+    }
+
+    // Method to close the test and remove the iframe. A parent Close must also settle
+    // startCardioTest(), otherwise that promise stays pending after the iframe is gone.
     closeTest() {
+        if (this.resolveTest) {
+            const error = new Error(ERROR_CODES.AIZERR011.note);
+            error.code = ERROR_CODES.AIZERR011.code;
+            this.settleTest('reject', error);
+        }
         if (this.iframe) {
-            const container = document.getElementById(this.containerId);
-            container?.removeChild(this.iframe); // Remove the iframe from the DOM
-            this.iframe = null; // Clear the iframe reference
+            // parentNode, not getElementById: a re-rendered container keeps the same id while the
+            // iframe is no longer its child, and removeChild would throw.
+            this.iframe.parentNode?.removeChild(this.iframe);
+            this.iframe = null;
+            this.iframeKind = null;
             console.log("Iframe closed.");
         } else {
             console.log("No iframe to close.");
@@ -705,6 +792,9 @@ export default async function ISelfieTest(options) {
             success: true,
             message: "SDK is already initialized.",
             startCardioTest: () => instance.startTest(),
+            startCalibration: () => instance.startCalibration(),
+            startAppointmentScan: () => instance.startAppointmentScan(),
+            patientStatus: () => instance.patientStatus(),
             closeTest: () => instance.closeTest(),
             isAvailable: instance.getAvailability(),
         };
@@ -721,6 +811,9 @@ export default async function ISelfieTest(options) {
                 success: true,
                 message: "SDK initialized successfully.",
                 startCardioTest: () => instance.startTest(),
+                startCalibration: () => instance.startCalibration(),
+                startAppointmentScan: () => instance.startAppointmentScan(),
+                patientStatus: () => instance.patientStatus(),
                 closeTest: () => instance.closeTest(),
                 isAvailable: instance.getAvailability(),
             };
@@ -744,6 +837,9 @@ export default async function ISelfieTest(options) {
 
 // Export test control functions
 export const startCardioTest = () => instance?.startTest();
+export const startCalibration = () => instance?.startCalibration();
+export const startAppointmentScan = () => instance?.startAppointmentScan();
+export const patientStatus = () => instance?.patientStatus();
 export const closeTest = () => instance?.closeTest();
 export const getAvailability = () => instance?.getAvailability();
 
@@ -751,6 +847,9 @@ export const getAvailability = () => instance?.getAvailability();
 if (typeof window !== 'undefined') {
     window.ISelfieCardioSDK = ISelfieTest;
     window.startCardioTest = startCardioTest;
+    window.startCalibration = startCalibration;
+    window.startAppointmentScan = startAppointmentScan;
+    window.patientStatus = patientStatus;
     window.closeTest = closeTest;
     window.getAvailability = getAvailability;
 }

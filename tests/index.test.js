@@ -55,6 +55,7 @@ function mockFetch(routes) {
         else if (url === ORG_STATUS_URL) key = 'orgStatus';
         else if (url.startsWith('https://api.test/subscription/central/sdk/')) key = 'subscriptions';
         else if (url === REFRESH_URL) key = 'refresh';
+        else if (url === 'https://api.test/sdk/patient/status') key = 'patientStatus';
 
         const route = key && routes[key];
         if (!route) throw new Error(`Unexpected fetch: ${url}`);
@@ -613,6 +614,15 @@ describe('iframe messages', () => {
         expect(error.code).toBeUndefined();
     });
 
+    test('closeTest rejects a pending test with AIZERR011 and removes the iframe', async () => {
+        const { sdk, pending } = await startPendingTest();
+
+        sdk.closeTest();
+
+        await expect(pending).rejects.toMatchObject({ code: 'AIZERR011', message: 'Test cancelled' });
+        expect(document.getElementById('iselfietest-iframe')).toBeNull();
+    });
+
     test('iselfietest-close rejects a pending test with AIZERR011', async () => {
         const { pending } = await startPendingTest();
 
@@ -851,5 +861,108 @@ describe('2.0.0 — the credential is renewed before a test starts', () => {
         await flush();
         expect(calledUrls(fetchMock)).toContain(REFRESH_URL);
         expect(document.getElementById('iselfietest-iframe')).not.toBeNull();
+    });
+});
+
+describe('calibration', () => {
+    const ROUTES = { verify: VERIFIED, orgStatus: FREE_STATUS, subscriptions: NO_SUBS };
+    const STATUS = {
+        status: 200,
+        body: {
+            success: true,
+            data: {
+                app_user_id: 'user-1',
+                profile: { dob: null, sex: null },
+                calibration: { calibrated: false, expired: false, readings: 0 },
+            },
+        },
+    };
+
+    test('patientStatus posts the app user id with the API key and returns data', async () => {
+        const fetchMock = mockFetch({ ...ROUTES, patientStatus: STATUS });
+        const mod = loadSdk();
+        const sdk = await mod.default(API_KEY_CONFIG);
+        const status = await sdk.patientStatus();
+
+        expect(status.calibration.calibrated).toBe(false);
+        const call = fetchMock.mock.calls.find((entry) => String(entry[0]).includes('/sdk/patient/status'));
+        expect(JSON.parse(call[1].body)).toEqual({ app_user_id: 'user-1' });
+        expect(call[1].headers['X-Api-Key']).toBe('key-1');
+    });
+
+    test('patientStatus throws the server code', async () => {
+        mockFetch({
+            ...ROUTES,
+            patientStatus: { status: 400, body: { success: false, code: 'APP_USER_ID_REQUIRED', message: 'app_user_id is required.' } },
+        });
+        const mod = loadSdk();
+        const sdk = await mod.default(API_KEY_CONFIG);
+        await expect(sdk.patientStatus()).rejects.toMatchObject({ code: 'APP_USER_ID_REQUIRED' });
+    });
+
+    test('startCalibration opens the calibration wizard and resolves when it is closed', async () => {
+        const { sdk } = await initSdk(API_KEY_CONFIG, ROUTES);
+        const container = document.createElement('div');
+        container.id = 'iselfietest';
+        document.body.appendChild(container);
+        try {
+            const pending = sdk.startCalibration();
+            await flush();
+            const iframe = document.getElementById('iselfietest-iframe');
+            expect(iframe.src).toBe('https://app.test/sdk/calibration?isSDK=true');
+
+            const status = { app_user_id: 'user-1', calibration: { calibrated: true, validUntil: '2027-03-09T15:00:00.000Z' } };
+            postFromIframe({
+                type: 'iselfietest-calibration-complete',
+                data: { status, next: 'close' },
+            });
+            await expect(pending).resolves.toEqual({ status });
+            expect(document.getElementById('iselfietest-iframe')).toBeNull();
+        } finally {
+            container.remove();
+        }
+    });
+
+    test('Start test keeps the promise open until the scan finishes and attaches the calibration', async () => {
+        const { sdk } = await initSdk(API_KEY_CONFIG, ROUTES);
+        const container = document.createElement('div');
+        container.id = 'iselfietest';
+        document.body.appendChild(container);
+        try {
+            const pending = sdk.startCalibration();
+            await flush();
+            const status = { app_user_id: 'user-1', calibration: { calibrated: true, validUntil: '2027-03-09T15:00:00.000Z' } };
+            postFromIframe({
+                type: 'iselfietest-calibration-complete',
+                data: { status, next: 'test' },
+            });
+            await flush();
+            expect(document.getElementById('iselfietest-iframe').src).toBe(
+                'https://app.test/sdk/before-cardio-test?isSDK=true&useCalibration=1',
+            );
+
+            postFromIframe({ type: 'iselfietest-complete', data: { test: { hr: 70 } } });
+            await expect(pending).resolves.toEqual({ test: { hr: 70 }, status });
+        } finally {
+            container.remove();
+        }
+    });
+
+    test('startAppointmentScan opens the appointment page and startCardioTest stays on the regular page', async () => {
+        const { sdk } = await initSdk(API_KEY_CONFIG, ROUTES);
+        const container = document.createElement('div');
+        container.id = 'iselfietest';
+        document.body.appendChild(container);
+        try {
+            const pending = sdk.startAppointmentScan();
+            await flush();
+            expect(document.getElementById('iselfietest-iframe').src).toBe(
+                'https://app.test/sdk/before-cardio-test?isSDK=true&appointment=1',
+            );
+            postFromIframe({ type: 'iselfietest-close' });
+            await expect(pending).rejects.toMatchObject({ code: 'AIZERR011' });
+        } finally {
+            container.remove();
+        }
     });
 });
