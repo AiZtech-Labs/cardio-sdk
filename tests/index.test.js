@@ -91,6 +91,7 @@ const flush = () => new Promise((resolve) => realSetImmediate(resolve));
 const postFromIframe = (payload) => window.dispatchEvent(new MessageEvent('message', { data: payload }));
 
 beforeEach(() => {
+    localStorage.clear();
     jest.spyOn(console, 'log').mockImplementation(() => {});
     jest.spyOn(console, 'warn').mockImplementation(() => {});
     jest.spyOn(console, 'error').mockImplementation(() => {});
@@ -99,6 +100,9 @@ beforeEach(() => {
 afterEach(() => {
     jest.restoreAllMocks();
     delete global.fetch;
+    document.querySelectorAll('#iselfietest-sync-iframe, #iselfietest-iframe').forEach((node) => {
+        node.parentNode?.removeChild(node);
+    });
 });
 
 describe('ERROR_CODES', () => {
@@ -124,6 +128,7 @@ describe('initialize — verification', () => {
         expect(sdk.isAvailable).toEqual({ value: true, message: 'Free account' });
         expect(typeof sdk.startCardioTest).toBe('function');
         expect(typeof sdk.closeTest).toBe('function');
+        expect(document.getElementById('iselfietest-sync-iframe')).not.toBeNull();
 
         expect(calledUrls(fetchMock)).toEqual([VERIFY_URL, ORG_STATUS_URL, SUBSCRIPTIONS_URL]);
         const [, verifyInit] = fetchMock.mock.calls[0];
@@ -191,6 +196,66 @@ describe('initialize — verification', () => {
         });
 
         expect(sdk.isAvailable.code).toBe('AIZERR012');
+    });
+
+    test('network failure reuses the last successful check for the same key', async () => {
+        const online = await initSdk(API_KEY_CONFIG, {
+            verify: VERIFIED,
+            orgStatus: FREE_STATUS,
+            subscriptions: NO_SUBS,
+        });
+        expect(online.sdk.success).toBe(true);
+
+        const { sdk } = await initSdk(API_KEY_CONFIG, {
+            verify: new TypeError('Failed to fetch'),
+        });
+        expect(sdk.success).toBe(true);
+        expect(sdk.isAvailable.value).toBe(true);
+    });
+
+    test('offline init refuses the cached check when enableOffline is false', async () => {
+        const online = await initSdk(API_KEY_CONFIG, {
+            verify: VERIFIED,
+            orgStatus: FREE_STATUS,
+            subscriptions: NO_SUBS,
+        });
+        expect(online.sdk.success).toBe(true);
+
+        const onLine = jest.spyOn(navigator, 'onLine', 'get').mockReturnValue(false);
+        try {
+            const fetchMock = mockFetch({});
+            const mod = loadSdk();
+            const sdk = await mod.default({ ...API_KEY_CONFIG, options: { enableOffline: false } });
+            expect(sdk.success).toBe(false);
+            expect(sdk.isAvailable.code).toBe('AIZERR012');
+            expect(fetchMock).not.toHaveBeenCalled();
+        } finally {
+            onLine.mockRestore();
+        }
+    });
+
+    test('offline init reuses the last check and does not call verify or org status', async () => {
+        const online = await initSdk(API_KEY_CONFIG, {
+            verify: VERIFIED,
+            orgStatus: FREE_STATUS,
+            subscriptions: NO_SUBS,
+        });
+        expect(online.sdk.success).toBe(true);
+        document.querySelectorAll('#iselfietest-sync-iframe').forEach((node) => {
+            node.parentNode?.removeChild(node);
+        });
+
+        const onLine = jest.spyOn(navigator, 'onLine', 'get').mockReturnValue(false);
+        try {
+            const fetchMock = mockFetch({});
+            const mod = loadSdk();
+            const sdk = await mod.default(API_KEY_CONFIG);
+            expect(sdk.success).toBe(true);
+            expect(fetchMock).not.toHaveBeenCalled();
+            expect(document.getElementById('iselfietest-sync-iframe')).toBeNull();
+        } finally {
+            onLine.mockRestore();
+        }
     });
 
     test('verify 500 → AIZERR012: the service failed, the credential did not', async () => {
@@ -489,7 +554,7 @@ describe('startCardioTest() — failures settle the promise', () => {
         });
     });
 
-    test('rejects with AIZERR004 when orgStatus fails at the network level', async () => {
+    test('a later orgStatus network failure still opens the scan from the last successful check', async () => {
         let orgStatus = FREE_STATUS;
         const { sdk } = await initSdk(API_KEY_CONFIG, {
             verify: VERIFIED,
@@ -498,10 +563,76 @@ describe('startCardioTest() — failures settle the promise', () => {
         });
 
         orgStatus = new TypeError('Failed to fetch');
-        await expect(sdk.startCardioTest()).rejects.toMatchObject({
-            code: 'AIZERR004',
-            message: 'Failed to fetch organization status.',
+        await expect(sdk.startCardioTest()).rejects.toThrow(/Container element/);
+    });
+
+    const offlineBudgetStatus = (offline) => ({
+        status: 200,
+        body: {
+            data: {
+                accountType: 'free',
+                totalCardioTestCount: 0,
+                entitlement: {
+                    mode: 'off',
+                    products: { cardio: { entitled: true, remaining: 8, unlimited: false, offline } },
+                },
+            },
+        },
+    });
+
+    test('offline start rejects with AIZERR012 when enableOffline is false', async () => {
+        const { sdk } = await initSdk({ ...API_KEY_CONFIG, options: { enableOffline: false } }, {
+            verify: VERIFIED,
+            orgStatus: FREE_STATUS,
+            subscriptions: NO_SUBS,
         });
+        expect(sdk.success).toBe(true);
+
+        const onLine = jest.spyOn(navigator, 'onLine', 'get').mockReturnValue(false);
+        try {
+            await expect(sdk.startCardioTest()).rejects.toMatchObject({ code: 'AIZERR012' });
+        } finally {
+            onLine.mockRestore();
+        }
+    });
+
+    test('offline start is refused when the org offline budget is already used up', async () => {
+        let orgStatus = offlineBudgetStatus({ allowed: true, maxTests: 5, maxDays: 7, available: 0, cappedBy: 'quota' });
+        const { sdk } = await initSdk(API_KEY_CONFIG, {
+            verify: VERIFIED,
+            orgStatus: () => orgStatus,
+            subscriptions: NO_SUBS,
+        });
+        expect(sdk.success).toBe(true);
+
+        orgStatus = new TypeError('Failed to fetch');
+        await expect(sdk.startCardioTest()).rejects.toMatchObject({ code: 'AIZERR002' });
+    });
+
+    test('offline start is refused after the org maxDays window', async () => {
+        let orgStatus = offlineBudgetStatus({ allowed: true, maxTests: 5, maxDays: 2, available: 4, cappedBy: 'max' });
+        const { sdk } = await initSdk(API_KEY_CONFIG, {
+            verify: VERIFIED,
+            orgStatus: () => orgStatus,
+            subscriptions: NO_SUBS,
+        });
+        const key = Object.keys(localStorage).find((name) => name.startsWith('iselfie_sdk_offline_init:'));
+        const cached = JSON.parse(localStorage.getItem(key));
+        cached.savedAt = Date.now() - 3 * 24 * 60 * 60 * 1000;
+        localStorage.setItem(key, JSON.stringify(cached));
+
+        orgStatus = new TypeError('Failed to fetch');
+        await expect(sdk.startCardioTest()).rejects.toThrow(/Offline access window ended/);
+    });
+
+    test('an online start still runs when the offline budget is zero', async () => {
+        const { sdk } = await initSdk(API_KEY_CONFIG, {
+            verify: VERIFIED,
+            orgStatus: offlineBudgetStatus({ allowed: true, maxTests: 0, maxDays: 7, available: 0, cappedBy: 'max' }),
+            subscriptions: NO_SUBS,
+        });
+        expect(sdk.success).toBe(true);
+        await expect(sdk.startCardioTest()).rejects.toThrow(/Container element/);
     });
 
     test('rejects with the availability code when the account is no longer allowed', async () => {
@@ -586,9 +717,11 @@ describe('iframe messages', () => {
         expect(iframe.parentElement).toBe(container);
         expect(iframe.src).toBe('https://app.test/sdk/before-cardio-test?isSDK=true');
         expect(iframe.allow).toBe('camera; microphone');
+        expect(document.getElementById('iselfietest-sync-iframe')).toBeNull();
 
         postFromIframe({ type: 'iselfietest-close' });
         await expect(pending).rejects.toMatchObject({ code: 'AIZERR011' });
+        expect(document.getElementById('iselfietest-sync-iframe')).not.toBeNull();
     });
 
     test('iselfietest-error rejects the pending test with the reported code and closes the iframe', async () => {
@@ -630,6 +763,44 @@ describe('iframe messages', () => {
 
         await expect(pending).rejects.toMatchObject({ code: 'AIZERR011', message: 'Test cancelled' });
         expect(document.getElementById('iselfietest-iframe')).toBeNull();
+    });
+
+    test('an offline sync message reaches onOfflineSync and leaves the test open', async () => {
+        const onOfflineSync = jest.fn();
+        const { pending } = await startPendingTest({ ...API_KEY_CONFIG, onOfflineSync });
+
+        postFromIframe({ type: 'iselfietest-synced', data: { clientId: 'cid-1' } });
+        postFromIframe({ type: 'iselfietest-sync-failed', data: { clientId: 'cid-2', message: 'quota_exhausted' } });
+
+        expect(onOfflineSync).toHaveBeenNthCalledWith(1, { status: 'synced', clientId: 'cid-1', message: null });
+        expect(onOfflineSync).toHaveBeenNthCalledWith(2, { status: 'failed', clientId: 'cid-2', message: 'quota_exhausted' });
+        expect(document.getElementById('iselfietest-iframe')).not.toBeNull();
+        postFromIframe({ type: 'iselfietest-close' });
+        await expect(pending).rejects.toMatchObject({ code: 'AIZERR011' });
+    });
+
+    test('a finished upload pass reports the synced count and leaves the test open', async () => {
+        const onOfflineSyncComplete = jest.fn();
+        const { pending } = await startPendingTest({ ...API_KEY_CONFIG, onOfflineSyncComplete });
+
+        postFromIframe({ type: 'iselfietest-sync-complete', data: { synced: 2, failed: 0 } });
+
+        expect(onOfflineSyncComplete).toHaveBeenCalledWith({ synced: 2, failed: 0 });
+        expect(document.getElementById('iselfietest-iframe')).not.toBeNull();
+        postFromIframe({ type: 'iselfietest-close' });
+        await expect(pending).rejects.toMatchObject({ code: 'AIZERR011' });
+    });
+
+    test('a failed upload pass keeps the hidden sync frame open', async () => {
+        const { sdk } = await initSdk(API_KEY_CONFIG, ROUTES);
+        expect(document.getElementById('iselfietest-sync-iframe')).not.toBeNull();
+
+        postFromIframe({ type: 'iselfietest-sync-complete', data: { synced: 0, failed: 1 } });
+        expect(document.getElementById('iselfietest-sync-iframe')).not.toBeNull();
+
+        postFromIframe({ type: 'iselfietest-sync-complete', data: { synced: 1, failed: 0 } });
+        expect(document.getElementById('iselfietest-sync-iframe')).toBeNull();
+        expect(sdk.success).toBe(true);
     });
 
     test('iselfietest-complete resolves with the result; iselfietest-credential rotates the key for later calls', async () => {
