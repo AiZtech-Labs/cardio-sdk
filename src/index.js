@@ -61,6 +61,17 @@ export const ERROR_CODES = {
 // same object keeps that expression working and still reading 'AIZERR005', the wire value.
 ERROR_CODES.AIZERR006 = ERROR_CODES.AIZERR005;
 
+function browserOffline() {
+    return typeof navigator !== 'undefined' && navigator.onLine === false;
+}
+
+function offlineNetworkError(message) {
+    const error = new Error(message);
+    error.networkError = true;
+    error.code = ERROR_CODES.AIZERR012.code;
+    return error;
+}
+
 // Parse a fetch Response body as JSON. Returns {} when the body is empty or not JSON (an HTML
 // error page from a proxy, a 204, a truncated response) so callers can read fields off the
 // result with plain property access instead of crashing on the parse.
@@ -79,6 +90,10 @@ class ISelfieTestInstance {
         // Initialize class properties
         this.iframe = null;
         this.iframeKind = null;
+        this.syncIframe = null;
+        this.syncWatching = false;
+        this.messageListening = false;
+        this.initRetryTimer = null;
         this.pendingCalibration = null;
         this.resolveTest = null;
         this.rejectTest = null;
@@ -105,6 +120,11 @@ class ISelfieTestInstance {
         // Old servers send no block, so every mode keeps working against them.
         this.entitlementSource = String(_config?.entitlementSource || 'auto').toLowerCase();
         if (!['auto', 'rbac', 'legacy'].includes(this.entitlementSource)) this.entitlementSource = 'auto';
+        // Optional. Called when a result captured offline is later uploaded, or that upload is refused.
+        // It does not settle startCardioTest() and it does not close the iframe.
+        this.onOfflineSync = typeof _config?.onOfflineSync === 'function' ? _config.onOfflineSync : null;
+        // Optional. Called after an iframe finishes an upload pass, with { synced, failed }.
+        this.onOfflineSyncComplete = typeof _config?.onOfflineSyncComplete === 'function' ? _config.onOfflineSyncComplete : null;
 
         // Options for customizing the test
         this.options = {
@@ -126,6 +146,7 @@ class ISelfieTestInstance {
             progressBarPosition: _config?.options?.progressBarPosition ?? 'bottom', // Position of the progress bar
             showLanguageSelector: _config?.options?.showLanguageSelector ?? true, // Show language selector
             enableMobileCameraSwap: _config?.options?.enableMobileCameraSwap ?? false, // Allow users to swap between front/rear cameras on mobile devices during the test
+            enableOffline: _config?.options?.enableOffline ?? true, // Allow a Cardio scan to finish when the device has no connection
         };
 
         // Styling options
@@ -144,6 +165,16 @@ class ISelfieTestInstance {
 
     // Method to verify API key with the backend
     async verifyApiKey() {
+        if (browserOffline()) {
+            this.success = false;
+            return {
+                success: false,
+                networkError: true,
+                message: 'Network error occurred',
+                errorCode: ERROR_CODES.AIZERR012.code,
+                errorMessage: ERROR_CODES.AIZERR012.note,
+            };
+        }
         try {
             let response, result;
             
@@ -194,6 +225,7 @@ class ISelfieTestInstance {
             const failure = this.verificationFailureCode(null);
             return { 
                 success: false, 
+                networkError: true,
                 message: error.message ?? 'Network error occurred',
                 errorCode: failure.code,
                 errorMessage: failure.note
@@ -244,6 +276,9 @@ class ISelfieTestInstance {
 
     // Fetch organization status
     async fetchOrgStatus() {
+        if (browserOffline()) {
+            throw offlineNetworkError('Failed to fetch organization status.');
+        }
         let response;
         try {
             response = await fetch(`${this.config.backend_url}/sdk/central/orgStatus`, {
@@ -257,7 +292,9 @@ class ISelfieTestInstance {
                 }),
             });
         } catch (error) {
-            throw new Error('Failed to fetch organization status.');
+            const wrapped = new Error('Failed to fetch organization status.');
+            wrapped.networkError = true;
+            throw wrapped;
         }
         const result = await readJson(response);
         if (!response.ok) {
@@ -271,6 +308,9 @@ class ISelfieTestInstance {
         if (!this.organization?._id) {
             throw new Error('Organization ID not available.');
         }
+        if (browserOffline()) {
+            throw offlineNetworkError('Failed to fetch subscription list.');
+        }
         let response;
         try {
             response = await fetch(`${this.config.backend_url}/subscription/central/sdk/${this.organization._id}/list`, {
@@ -281,7 +321,7 @@ class ISelfieTestInstance {
                 },
             });
         } catch (error) {
-            throw new Error('Failed to fetch subscription list.');
+            throw offlineNetworkError('Failed to fetch subscription list.');
         }
         const result = await readJson(response);
         if (!response.ok) {
@@ -346,6 +386,8 @@ class ISelfieTestInstance {
         try {
             // Fetch additional data
             const orgStatus = await this.fetchOrgStatus();
+            this.offlineBudget = orgStatus?.entitlement?.products?.cardio?.offline || null;
+            this.offlineBudgetFresh = true;
 
             // Server-driven path. 'rbac': the block is authoritative whenever present. 'auto': only
             // when the server says it is ENFORCING — at off/shadow the server would serve the test
@@ -425,11 +467,82 @@ class ISelfieTestInstance {
             // A failed status/subscription request (auth rejected, 5xx, network) becomes a coded
             // refusal instead of an exception, so initialize() and startTest() always settle.
             console.error('Organization status check failed:', error?.message ?? error);
+            this.offlineBudgetFresh = false;
+            const cached = error?.networkError && this.options.enableOffline !== false ? this.readOfflineInit() : null;
+            if (cached?.availability?.value) {
+                const blocked = this.offlineBudgetRefusal(cached);
+                return blocked || cached.availability;
+            }
             return {
                 value: false,
                 message: error?.message || 'Failed to check organization status.',
                 code: error?.code || ERROR_CODES.AIZERR004.code,
             };
+        }
+    }
+
+    offlineInitKey() {
+        return `iselfie_sdk_offline_init:${this.config?.backend_url || ''}:${this.apiKey || ''}`;
+    }
+
+    saveOfflineInit(availability) {
+        if (!availability?.value || typeof localStorage === 'undefined') return;
+        try {
+            localStorage.setItem(this.offlineInitKey(), JSON.stringify({
+                organization: this.organization,
+                availability,
+                budget: this.offlineBudget || null,
+                savedAt: Date.now(),
+            }));
+        } catch (e) {
+            /* private mode can refuse storage */
+        }
+    }
+
+    // Hosted offline uses the same org numbers: available tests left, and maxDays from the last online check.
+    offlineBudgetRefusal(cached) {
+        const budget = cached?.budget;
+        if (!budget) return null;
+        if (budget.allowed === false) {
+            return { value: false, message: ERROR_CODES.AIZERR010.note, code: ERROR_CODES.AIZERR010.code };
+        }
+        if (typeof budget.maxDays === 'number' && budget.maxDays > 0 && cached.savedAt) {
+            const expiresAt = cached.savedAt + budget.maxDays * 24 * 60 * 60 * 1000;
+            if (Date.now() >= expiresAt) {
+                return { value: false, message: 'Offline access window ended' };
+            }
+        }
+        if (typeof budget.available === 'number' && budget.available <= 0) {
+            return { value: false, message: ERROR_CODES.AIZERR002.note, code: ERROR_CODES.AIZERR002.code };
+        }
+        return null;
+    }
+
+    clearOfflineInit() {
+        if (typeof localStorage === 'undefined') return;
+        try {
+            localStorage.removeItem(this.offlineInitKey());
+        } catch (e) {
+            /* private mode can refuse storage */
+        }
+    }
+
+    cachedOfflineBudget() {
+        const cached = this.readOfflineInit();
+        if (!cached?.budget) return null;
+        return { ...cached.budget, savedAt: cached.savedAt || null };
+    }
+
+    readOfflineInit() {
+        if (typeof localStorage === 'undefined') return null;
+        try {
+            const raw = localStorage.getItem(this.offlineInitKey());
+            if (!raw) return null;
+            const parsed = JSON.parse(raw);
+            if (!parsed?.organization?._id || !parsed?.availability?.value) return null;
+            return parsed;
+        } catch (e) {
+            return null;
         }
     }
 
@@ -479,6 +592,22 @@ class ISelfieTestInstance {
     async initialize() {
         const result = await this.verifyApiKey();
         if (!result.success) {
+            // Offline, the verify call cannot run. A previous successful check for this
+            // same key is enough to open the scan; the result uploads when the network returns.
+            if (result.networkError && this.options.enableOffline !== false) {
+                const cached = this.readOfflineInit();
+                if (cached) {
+                    const blocked = this.offlineBudgetRefusal(cached);
+                    if (blocked) {
+                        this.isAvailable = blocked;
+                        return this.isAvailable;
+                    }
+                    this.organization = cached.organization;
+                    this.success = true;
+                    this.isAvailable = cached.availability;
+                    return this.isAvailable;
+                }
+            }
             // Handle specific error codes
             if (result.errorCode) {
                 const availability = {
@@ -502,8 +631,59 @@ class ISelfieTestInstance {
         }
 
         this.isAvailable = await this.checkOrgStatus();
+        if (this.offlineBudgetFresh) {
+            if (this.isAvailable?.value) this.saveOfflineInit(this.isAvailable);
+            else this.clearOfflineInit();
+        }
 
         return this.isAvailable;
+    }
+
+    ensureMessageListener() {
+        if (this.messageListening) return;
+        this.messageListening = true;
+        window.addEventListener('message', (event) => this.handleIncomingMessages(event), false);
+    }
+
+    clearInitRetry() {
+        if (this.initRetryTimer != null) {
+            clearInterval(this.initRetryTimer);
+            this.initRetryTimer = null;
+        }
+    }
+
+    // Keep a hidden initialized iframe ready so queued offline results upload as soon as
+    // the device is online, including after the parent page reloads.
+    watchOfflineSync() {
+        if (this.syncWatching || typeof window === 'undefined') return;
+        this.syncWatching = true;
+        this.ensureMessageListener();
+        this.onBrowserOnline = () => this.startOfflineSyncFrame();
+        window.addEventListener('online', this.onBrowserOnline);
+        this.startOfflineSyncFrame();
+    }
+
+    startOfflineSyncFrame() {
+        if (browserOffline() || this.iframe || this.syncIframe || !this.success) return;
+        if (typeof document === 'undefined' || !document.body) return;
+
+        const frame = document.createElement('iframe');
+        frame.id = 'iselfietest-sync-iframe';
+        frame.title = 'iSelfie offline sync';
+        frame.setAttribute('aria-hidden', 'true');
+        frame.style.cssText = 'position:absolute;width:1px;height:1px;border:0;opacity:0;pointer-events:none';
+        frame.src = `${this.config.frontend_url}/sdk/before-cardio-test?isSDK=true`;
+        this.syncIframe = frame;
+        document.body.appendChild(frame);
+        frame.onload = () => this.sendMessageToIframe(frame);
+    }
+
+    stopOfflineSyncFrame() {
+        this.clearInitRetry();
+        if (this.syncIframe) {
+            this.syncIframe.parentNode?.removeChild(this.syncIframe);
+            this.syncIframe = null;
+        }
     }
 
     iframeSrc(kind, { useCalibration = false } = {}) {
@@ -519,6 +699,7 @@ class ISelfieTestInstance {
 
     // Method to create and display the iframe for the test or the calibration wizard
     createIframe(container, kind = 'test') {
+        this.stopOfflineSyncFrame();
         const src = this.iframeSrc(kind);
         if (this.iframe) {
             if (this.iframeKind !== kind) {
@@ -549,12 +730,12 @@ class ISelfieTestInstance {
             this.sendMessageToIframe(); // Send initial message when iframe is loaded
         };
 
-        // Listen for messages from the iframe
-        window.addEventListener('message', (event) => this.handleIncomingMessages(event), false);
+        this.ensureMessageListener();
     }
 
     // Method to send initialization message to the iframe
-    sendMessageToIframe() {
+    sendMessageToIframe(target = this.iframe) {
+        if (!target) return;
         const message = {
             type: 'iselfietest-sdk-init', // Message type
             data: {
@@ -566,6 +747,7 @@ class ISelfieTestInstance {
                     logo: this.organization?.imageUrl
                 },
                 privilege: this.organization?.privilege,
+                offlineBudget: this.cachedOfflineBudget(),
                 appUserId: this.appUserId,
                 domain: this.domain,
                 options: this.options,
@@ -586,13 +768,18 @@ class ISelfieTestInstance {
         };
 
         // Retry sending the message until acknowledged
-        const retryInterval = setInterval(() => {
-            this.iframe.contentWindow.postMessage(message, this.config.frontend_url);
+        this.clearInitRetry();
+        this.initRetryTimer = setInterval(() => {
+            if (!target.contentWindow) {
+                this.clearInitRetry();
+                return;
+            }
+            target.contentWindow.postMessage(message, this.config.frontend_url);
 
             // Check for acknowledgment from the iframe
             const acknowledgeMessage = (event) => {
-                if (event.data.type === 'iselfietest-sdk-ack') {
-                    clearInterval(retryInterval);
+                if (event.data?.type === 'iselfietest-sdk-ack') {
+                    this.clearInitRetry();
                     window.removeEventListener('message', acknowledgeMessage);
                 }
             };
@@ -659,6 +846,25 @@ class ISelfieTestInstance {
             this.closeTest(); // Close the iframe
         }
 
+        if (type === 'iselfietest-synced' || type === 'iselfietest-sync-failed') {
+            this.onOfflineSync?.({
+                status: type === 'iselfietest-synced' ? 'synced' : 'failed',
+                clientId: data?.clientId || null,
+                message: data?.message || null,
+            });
+            return;
+        }
+
+        if (type === 'iselfietest-sync-complete') {
+            this.onOfflineSyncComplete?.({
+                synced: Number(data?.synced) || 0,
+                failed: Number(data?.failed) || 0,
+            });
+            // Keep the hidden frame open when an upload is still waiting, so the next pass can retry.
+            if (!this.iframe && !(Number(data?.failed) > 0)) this.stopOfflineSyncFrame();
+            return;
+        }
+
         if (type === 'iselfietest-credential') {
             // The embedded page renews the short-lived access token and hands the new one up;
             // adopting it keeps later startTest() calls (and their API requests) working.
@@ -671,6 +877,9 @@ class ISelfieTestInstance {
     // Patient calibration state for the integrator, without opening the wizard.
     // The organization comes from the API key. app_user_id is the one passed at init.
     async patientStatus() {
+        if (browserOffline()) {
+            throw offlineNetworkError('Could not reach the service');
+        }
         try {
             const response = await fetch(`${this.config.backend_url}/sdk/patient/status`, {
                 method: 'POST',
@@ -706,10 +915,23 @@ class ISelfieTestInstance {
                 this.rejectTest = reject; // Set reject handler
                 if (kind !== 'calibration') this.pendingCalibration = null;
 
+                if (this.options.enableOffline === false && browserOffline()) {
+                    const error = new Error(ERROR_CODES.AIZERR012.note);
+                    error.code = ERROR_CODES.AIZERR012.code;
+                    reject(error);
+                    return;
+                }
+
                 // A second test in the same session may start long after the token was minted.
-                await this.refreshCredentialIfNeeded();
+                if (!browserOffline()) {
+                    await this.refreshCredentialIfNeeded();
+                }
 
                 let isAvailable = await this.checkOrgStatus();
+                if (this.offlineBudgetFresh) {
+                    if (isAvailable?.value) this.saveOfflineInit(isAvailable);
+                    else this.clearOfflineInit();
+                }
 
                 if(!isAvailable?.value) {
                     const errorMessage = isAvailable?.message || 'You have reached the maximum limit of cardio test usage policy. Please reach out to administrator.';
@@ -773,6 +995,7 @@ class ISelfieTestInstance {
         } else {
             console.log("No iframe to close.");
         }
+        this.startOfflineSyncFrame();
     }
 
     // Add method to check availability
@@ -807,6 +1030,7 @@ export default async function ISelfieTest(options) {
         const isAvailable = await instance.initialize();
 
         if(isAvailable?.value) {
+            instance.watchOfflineSync();
             return {
                 success: true,
                 message: "SDK initialized successfully.",

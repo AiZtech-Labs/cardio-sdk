@@ -15,7 +15,7 @@ Add the SDK to your project using npm or include it via a `<script>` tag for dir
 - **Using a Script Tag:**
 
     ```html
-    <script src="https://cdn.jsdelivr.net/npm/@aiztechlabs/cardio-sdk@2.0.4/dist/iselfie-cardio-sdk.umd.min.js"></script>
+    <script src="https://cdn.jsdelivr.net/npm/@aiztechlabs/cardio-sdk@2.0.8/dist/iselfie-cardio-sdk.umd.min.js"></script>
     ```
 
     Always pin a version in the script URL (as above) so a future release cannot change your integration until you choose to upgrade.
@@ -33,6 +33,8 @@ const sdk = await iSelfieCardioSDK({
   appUserId: "user-id",
   verificationMethod: "apikey", // Optional: 'apikey' (default) or 'accesstoken' (case insensitive)
   // entitlementSource: "auto", // Optional: 'auto' (default), 'rbac' or 'legacy' — see Initialization Parameters
+  // onOfflineSync: ({ status, clientId, message }) => {}, // Optional — see Offline mode
+  // onOfflineSyncComplete: ({ synced, failed }) => {}, // Optional — see Offline mode
   options: {
     displayResults: false,
     enablePDFSharing: false,
@@ -48,6 +50,7 @@ const sdk = await iSelfieCardioSDK({
     progressBarPosition: "top",
     showLanguageSelector: true,
     enableMobileCameraSwap: false,
+    enableOffline: true,
     instructionPage: {
       hidden: false,
       instructionContent: null
@@ -114,6 +117,7 @@ In case of using direct script tag for HTML, use the code below.
         progressBarPosition: "top",
         showLanguageSelector: true,
         enableMobileCameraSwap: false,
+        enableOffline: true,
         instructionPage: {
           hidden: false,
           instructionContent: null
@@ -192,6 +196,14 @@ Every mode keeps working against a server that sends no block.
 **Default**: `"auto"`  
 **Example**: `"legacy"`  
 
+**`onOfflineSync`**: (function, optional)  
+Called when a cardio result that was calculated on the device is later uploaded, or that upload is refused. The argument is `{ status, clientId, message }`. `status` is `"synced"` or `"failed"`. `clientId` is the id from the earlier `startCardioTest()` result. `message` is set on a refusal, for example `"quota_exhausted"`.
+
+This callback does not settle `startCardioTest()` and does not close the iframe. See [Offline mode](#offline-mode).
+
+**`onOfflineSyncComplete`**: (function, optional)  
+Called after an upload pass finishes. The argument is `{ synced, failed }`. `synced` is how many queued results were stored on that pass.
+
 ## Options
 
 A set of configurable features for customizing the cardio test behavior:
@@ -251,6 +263,10 @@ This option will show or hide the language selector.
 **`enableMobileCameraSwap`**: (boolean)  
 On phones and tablets (non-desktop browsers), when set to `true`, the live test shows a control that lets the user switch between the front (user) and rear (environment) camera. No effect on desktop. You can also persist this flag in organization `options` so partner embeds merge it with other defaults.  
 **Default**: `false`  
+
+**`enableOffline`**: (boolean)  
+When set to `true`, Cardio Test can finish on the device if there is no connection, as long as the hosted build includes the on-device models and the organization's plan allows it. When set to `false`, the scan needs the network. Init and `startCardioTest()` then refuse an offline device with `AIZERR012`, and a result is not saved for a later upload.  
+**Default**: `true`  
 
 **`instructionPage`**: (object)  
 Customization options for the instruction page displayed before the test starts:
@@ -464,10 +480,64 @@ The `startCardioTest()` method initiates the cardio test process. This method ca
 
     #### Behavior
 
-    - Success (`.then`): The test results are returned in the result object. This can include details such as measurements, timestamps, and test-specific outcomes.
+    - Success (`.then`): The test results are returned in the result object. This can include details such as measurements, timestamps, and test-specific outcomes. A result calculated on the device includes `test.syncPending` and `test.clientId`. See [Offline mode](#offline-mode).
     - Error (`.catch`): Any issues during the test (e.g., connection failures, user interruptions, or invalid configurations) are captured as error for logging or user feedback. The rejection is an `Error`; when the SDK refused the test, the embedded test reported a coded error, or the test was closed before completing, `error.code` carries one of the codes listed under [Error Codes](#error-codes).
 
 **Note**: Ensure that the SDK is properly initialized before calling `startCardioTest()`. Due to iOS restrictions requiring playback to be initiated through user interaction, the `disableAudio` option   cannot be set to false (audio enabled) while the `instructionPage.hidden` option is set to true. In this scenario, the SDK displays a "Continue" button without additional instructions, allowing users to initiate audio playback on the test screen.
+
+## Offline mode
+
+Cardio Test can finish when the device has no connection, on a hosted build that includes the on-device models. COVID and ECG stay online. `options.enableOffline` turns this on or off. The default is on. The hosted build supplies the models, and the organization's plan decides who may use them.
+
+While the instruction page is open, the test downloads those models. Inside the iframe the person can see that the modules are still downloading, that the device is ready for a later offline scan, or that the device is already offline.
+
+How a scan is completed:
+
+- An online scan is still analyzed by the server. `startCardioTest()` resolves with that server result, and the organization webhook is sent from that save.
+- With no connection, or when the server never answers and a local result is allowed, the scan is calculated on the device. `startCardioTest()` still resolves. `result.test.syncPending` is `true` and `result.test.clientId` is the id of the saved row. Heart index (`hi`) and atrial fibrillation (`af`) are `null` on that result. Appointment blood-pressure screening runs on the server path.
+- A plan refusal, including `quota_exhausted`, `not_entitled`, and a coded error such as `AIZERR010`, rejects the promise. That result is not saved for a later upload.
+- A device that is offline on a build without the on-device models rejects with `AIZERR012`.
+- Private browsing, a full on-device queue, or models that have not finished downloading leave the test open with a message and a way to try again. Those cases reject `startCardioTest()` when the person closes the test (`AIZERR011`).
+
+The iframe closes when the promise resolves. After a successful init, and again when the device comes back online, the SDK opens a hidden iframe, sends the session, and uploads any queued results. The same `clientId` is sent again. The server returns the existing row, so a lost reply does not create a second test. A network error stays queued and is tried again on a later pass. If that later upload is refused for quota or entitlement, `onOfflineSync` reports `status: "failed"` and the row stays queued for another try after the plan is renewed.
+
+`onOfflineSync` reports each uploaded or refused result. `onOfflineSyncComplete` reports `{ synced, failed }` for the pass.
+
+```javascript
+const sdk = await iSelfieCardioSDK({
+  apiKey: "your-api-key",
+  appUserId: "user-id",
+  onOfflineSync: function ({ status, clientId, message }) {
+    // status: "synced" or "failed"
+    // message is set when status is "failed", for example "quota_exhausted"
+  },
+});
+```
+
+A resolved on-device result uses the same `hr` shape as a server result: an object with `value`.
+
+```javascript
+{
+  test: {
+    hr: { value: 72 },
+    hrv: 45,
+    rr: 16,
+    spo2: 98,
+    bp: { systolic: 118, diastolic: 76, bp_label: "Normal" },
+    hi: null,
+    af: null,
+    createdAt: "2026-12-18T15:00:00.000Z",
+    syncPending: true,
+    clientId: "cid-1"
+  }
+}
+```
+
+The organization webhook is sent when the server analyzes an online scan. A result calculated on the device is stored later with `POST /saveCardioTestResult`, and that first successful store sends the same organization webhook. A retry of the same `clientId` does not send it again. `onOfflineSync` still reports the upload to the page that is open.
+
+When the organization status call has loaded a capability list, the on-device scan requires `product.cardio.offline.run`. Until that list is loaded, a build that includes the models allows the scan, so an older server cannot turn the test off by accident.
+
+The organization offline budget comes from `products.cardio.offline` on organization status: `available` is the shared org pool, and `maxDays` is the offline window from the last successful online check. After that first online check, a later offline `startCardioTest()` reuses it. A new offline scan is refused when the window has ended, when the org is not allowed offline, or when unsynced results already use up `available`. An online scan still runs when that offline budget is zero.
 
 ## Calibration
 
@@ -636,6 +706,12 @@ The JSON response contains detailed information about a completed cardio test. T
 
 - **`updatedAt`**: (Date)    
   Record update timestamp. Unique identifier for the webhook event.
+
+- **`syncPending`**: (boolean, on-device result only)    
+  `true` when the numbers were calculated on the device and are waiting to upload. Absent on a server result. See [Offline mode](#offline-mode).
+
+- **`clientId`**: (string, on-device result only)    
+  The id used when that saved result is uploaded. The same id is sent again so a retry returns the existing row.
 
 ## Test Result Response
 
@@ -809,6 +885,30 @@ The webhook response provides a comprehensive set of data about the test results
 - **Error Handling**: Logging and addressing any issues detected during the test.
 
 ## Changelog
+
+### 2.0.8
+
+- `options.enableOffline` turns Cardio offline mode on or off. The default is on. When it is off, an offline init and `startCardioTest()` reject with `AIZERR012`, and a scan is not saved for a later upload.
+- After init, and when the device comes back online, a hidden iframe uploads queued offline results without waiting for the next test. `onOfflineSyncComplete({ synced, failed })` reports that pass.
+
+### 2.0.7
+
+- When the browser reports that it is offline, init and `startCardioTest()` skip verify, organization status, the subscription list, and access-token refresh, and reuse the last successful check immediately.
+- `patientStatus()` returns a network error immediately while offline.
+- When an on-device result is stored after the device is back online, the first successful `POST /saveCardioTestResult` sends the organization webhook. A retry of the same `clientId` does not send it again.
+
+### 2.0.6
+
+- After one successful online check for an API key, a later offline init and `startCardioTest()` reuse that check when the server cannot be reached. A first-time key still needs the network.
+- The organization offline budget from `products.cardio.offline` is stored with that check. While offline, a new scan is refused when `maxDays` has ended or unsynced results already reach `available`. Quota exhaustion and the offline cap use the same limits the hosted app uses.
+- An online start still runs when the offline budget is zero.
+
+### 2.0.5
+
+- Cardio Test can complete on a hosted build that includes the on-device models when the device has no connection. There is no `enableOffline` option. The plan's `product.cardio.offline.run` capability gates it once that list is loaded.
+- `startCardioTest()` resolves an on-device result with `test.syncPending: true` and `test.clientId`. Heart index and atrial fibrillation are `null` on that result.
+- Optional `onOfflineSync({ status, clientId, message })` reports the later upload. It does not settle `startCardioTest()` and does not close the iframe. The upload runs the next time the iframe is open and the device is online.
+- `POST /saveCardioTestResult` stores that result. It does not send the organization webhook. The webhook stays on a scan the server analyzed.
 
 ### Calibration
 
